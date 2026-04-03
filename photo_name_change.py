@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import queue
 import re
+import shutil
+import subprocess
 import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -104,25 +108,28 @@ def parse_datetime_from_text(text: str) -> datetime | None:
 
 
 def extract_datetime_from_image(path: Path) -> datetime | None:
-    with Image.open(path) as image:
-        exif = image.getexif()
-        for tag_id in (36867, 36868, 306):  # DateTimeOriginal, DateTimeDigitized, DateTime
-            value = exif.get(tag_id)
-            if not value:
-                continue
-            parsed = parse_datetime_from_text(str(value))
-            if parsed:
-                return parsed
+    try:
+        with Image.open(path) as image:
+            exif = image.getexif()
+            for tag_id in (36867, 36868, 306):  # DateTimeOriginal, DateTimeDigitized, DateTime
+                value = exif.get(tag_id)
+                if not value:
+                    continue
+                parsed = parse_datetime_from_text(str(value))
+                if parsed:
+                    return parsed
 
-        for info_key in ("xmp", "xml", "exif"):
-            value = image.info.get(info_key)
-            if not value:
-                continue
-            if isinstance(value, bytes):
-                value = value.decode("utf-8", errors="ignore")
-            parsed = parse_datetime_from_text(str(value))
-            if parsed:
-                return parsed
+            for info_key in ("xmp", "xml", "exif"):
+                value = image.info.get(info_key)
+                if not value:
+                    continue
+                if isinstance(value, bytes):
+                    value = value.decode("utf-8", errors="ignore")
+                parsed = parse_datetime_from_text(str(value))
+                if parsed:
+                    return parsed
+    except Exception:
+        return None
 
     return None
 
@@ -146,6 +153,59 @@ def extract_datetime_from_heif_metadata(path: Path) -> datetime | None:
     return None
 
 
+def extract_datetime_from_video_metadata(path: Path) -> datetime | None:
+    if shutil.which("ffprobe") is None:
+        return None
+
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_entries",
+        "format_tags:stream_tags",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except Exception:
+        return None
+
+    if result.returncode != 0 or not result.stdout:
+        return None
+
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return parse_datetime_from_text(result.stdout)
+
+    tag_values: list[str] = []
+    format_tags = payload.get("format", {}).get("tags", {})
+    for key in (
+        "com.apple.quicktime.creationdate",
+        "creation_time",
+        "date",
+    ):
+        value = format_tags.get(key)
+        if value:
+            tag_values.append(str(value))
+
+    for stream in payload.get("streams", []):
+        tags = stream.get("tags", {})
+        for key in ("creation_time", "date"):
+            value = tags.get(key)
+            if value:
+                tag_values.append(str(value))
+
+    for value in tag_values:
+        parsed = parse_datetime_from_text(value)
+        if parsed:
+            return parsed
+
+    return parse_datetime_from_text(result.stdout)
+
+
 def get_capture_datetime(path: Path) -> datetime:
     dt = extract_datetime_from_image(path)
     if dt:
@@ -155,6 +215,10 @@ def get_capture_datetime(path: Path) -> datetime:
         dt = extract_datetime_from_heif_metadata(path)
         if dt:
             return dt
+
+    dt = extract_datetime_from_video_metadata(path)
+    if dt:
+        return dt
 
     # Fallback when metadata is missing.
     return datetime.fromtimestamp(path.stat().st_mtime)
@@ -182,19 +246,64 @@ def build_unique_output_path(stem: str, output_dir: Path, extension: str) -> Pat
         extra += 1
 
 
+def extract_video_frame_with_ffmpeg(path: Path) -> Image.Image | None:
+    if shutil.which("ffmpeg") is None:
+        return None
+
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(path),
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, check=False)
+    except Exception:
+        return None
+
+    if result.returncode != 0 or not result.stdout:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(result.stdout)) as frame:
+            return frame.copy()
+    except Exception:
+        return None
+
+
 def convert_image(input_path: Path, output_path: Path, output_format: str) -> None:
     format_config = OUTPUT_FORMATS[output_format]
-    with Image.open(input_path) as image:
-        image = ImageOps.exif_transpose(image)
-        if format_config.pil_format in {"JPEG", "HEIF"} and image.mode != "RGB":
-            image = image.convert("RGB")
+    image: Image.Image
+    exif_bytes = None
 
-        save_kwargs = dict(format_config.save_kwargs)
-        exif_bytes = image.info.get("exif")
-        if exif_bytes:
-            save_kwargs["exif"] = exif_bytes
+    try:
+        with Image.open(input_path) as source:
+            exif_bytes = source.info.get("exif")
+            prepared = ImageOps.exif_transpose(source)
+            image = prepared.copy()
+    except Exception as image_error:
+        recovered = extract_video_frame_with_ffmpeg(input_path)
+        if recovered is None:
+            raise image_error
+        image = recovered
 
-        image.save(output_path, format=format_config.pil_format, **save_kwargs)
+    if format_config.pil_format in {"JPEG", "HEIF"} and image.mode != "RGB":
+        image = image.convert("RGB")
+
+    save_kwargs = dict(format_config.save_kwargs)
+    if exif_bytes:
+        save_kwargs["exif"] = exif_bytes
+
+    image.save(output_path, format=format_config.pil_format, **save_kwargs)
 
 
 def process_directory(

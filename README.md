@@ -19,6 +19,7 @@ Examples:
 
 - Reads photo capture date from metadata (EXIF/XMP/HEIF metadata)
 - Converts images to `.jpg`, `.png`, or `.heic`
+- Handles some iPhone "corrupt JPG" cases where the file is actually a QuickTime/Live Photo video by extracting the first frame
 - GUI with:
   - Input folder picker
   - Output folder picker (default: `<input>/renamed`)
@@ -72,6 +73,7 @@ python photo_name_change.py pics --format heic --output-dir pics/renamed_heic
 - If metadata datetime is missing, the tool falls back to file modified time.
 - Output folder must be different from input folder.
 - HEIC support is provided via `pillow-heif`.
+- For mislabeled video files (for example `.JPG` files that are actually QuickTime), `ffprobe`/`ffmpeg` are used when available to read date and extract a still frame.
 
 ## Files
 
