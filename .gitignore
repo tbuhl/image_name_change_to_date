@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Never commit local/source/output pictures
+pics/
+renamed/
+**/renamed/
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.heif
+*.tif
+*.tiff
+*.bmp
+*.webp
